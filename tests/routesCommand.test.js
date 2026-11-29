@@ -73,6 +73,42 @@ test("route directory disables pagination at both ends", () => {
     assert.equal(lastButtons[1].disabled, true);
 });
 
+test("route directory shows the matching custom emoji beside each route", () => {
+    const expectedEmojis = [
+        ["X46", "<:X46:1576601709910687976>"],
+        ["C2", "<:C2:1576601685365629208>"],
+        ["80", "<:80:1576601662714511333>"],
+        ["21", "<:21:1576601648153755859>"],
+        ["14A", "<:14A:1576601642827799580>"]
+    ];
+    const routes = [
+        { number: "16" },
+        { number: "1" },
+        ...expectedEmojis.map(([number]) => ({ number })),
+        { number: "999" }
+    ];
+    const descriptions = [];
+
+    for (let page = 0; page < Math.ceil(routes.length / 5); page++) {
+        const components = buildDirectoryComponents(
+            routes,
+            page,
+            "owner",
+            "session"
+        )[1].toJSON();
+        descriptions.push(...components.components
+            .filter(component => component.type === 9)
+            .map(section => section.components[0].content));
+    }
+
+    assert.match(descriptions[0], /### <:16:1576601646325170287> Route 16/);
+    assert.match(descriptions[1], /### <:R1:1576601611978022912> Route 1/);
+    for (const [index, [route, emoji]] of expectedEmojis.entries()) {
+        assert.ok(descriptions[index + 2].includes(`### ${emoji} Route ${route}`));
+    }
+    assert.match(descriptions[7], /### Route 999/);
+});
+
 test("route details include destinations, timetable groups, and a Back button", () => {
     const components = buildRouteDetailsComponents(
         {
