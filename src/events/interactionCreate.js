@@ -19,8 +19,7 @@ module.exports = {
             );
 
             const response = {
-                content: "Something went wrong while processing that command.",
-                ephemeral: true
+                content: "Something went wrong while processing that command."
             };
 
             if (interaction.replied || interaction.deferred) {

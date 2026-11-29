@@ -10,7 +10,7 @@ Swindon Transit is an open-source project aiming to make public transport inform
 
 Planned functionality includes:
 
-- 🚌 **Route information** – Browse available bus routes.
+- 🚌 **Route information** – Browse available bus routes and timetables with `/routes`.
 - 🚏 **Stop information** – Find stops and their associated services.
 - 🕒 **Departures** – View upcoming departures from selected stops.
 - 📅 **Timetables** – Access scheduled service information.

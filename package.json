@@ -6,7 +6,7 @@
   "scripts": {
     "test": "node --test tests/*.test.js",
     "start": "node src/index.js",
-    "dev": "nodemon src/index.js",
+    "dev": "nodemon --signal SIGINT src/index.js",
     "import:gtfs": "node src/import/runImport.js",
     "register": "node src/discord/registerCommands.js"
   },

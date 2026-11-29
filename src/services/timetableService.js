@@ -1,4 +1,8 @@
 const { pool } = require("../database");
+const routeNumberCollator = new Intl.Collator("en", {
+    numeric: true,
+    sensitivity: "base"
+});
 
 // STOP SEARCH
 async function searchStops(searchTerm, limit = 10) {
@@ -42,6 +46,7 @@ async function getRoutes() {
             r.route_id,
             r.route_short_name,
             r.route_long_name,
+            MAX(r.route_desc) AS route_desc,
             r.route_color,
             r.route_text_color,
             COUNT(DISTINCT t.trip_id) AS journey_count,
@@ -57,23 +62,33 @@ async function getRoutes() {
             r.route_short_name,
             r.route_long_name,
             r.route_color,
-            r.route_text_color
-         ORDER BY
-            r.route_short_name,
-            r.route_id`
+            r.route_text_color`
     );
 
-    return rows.map(row => ({
-        id: row.route_id,
-        number: row.route_short_name,
-        name: row.route_long_name,
-        colour: row.route_color,
-        textColour: row.route_text_color,
-        journeyCount: Number(row.journey_count),
-        destinations: row.destinations
-            ? row.destinations.split("|||")
-            : []
-    }));
+    return rows
+        .map(row => ({
+            id: row.route_id,
+            number: row.route_short_name,
+            name: row.route_long_name,
+            description: row.route_desc,
+            colour: row.route_color,
+            textColour: row.route_text_color,
+            journeyCount: Number(row.journey_count),
+            destinations: row.destinations
+                ? row.destinations.split("|||")
+                : []
+        }))
+        .sort((a, b) => {
+            const aNumeric = /^\d/.test(a.number);
+            const bNumeric = /^\d/.test(b.number);
+
+            if (aNumeric !== bNumeric) {
+                return aNumeric ? -1 : 1;
+            }
+
+            return routeNumberCollator.compare(a.number, b.number)
+                || a.id.localeCompare(b.id);
+        });
 }
 
 async function getRouteDetails(routeNumber) {

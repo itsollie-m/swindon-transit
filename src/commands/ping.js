@@ -1,12 +1,17 @@
 const {
     SlashCommandBuilder,
     EmbedBuilder,
-    MessageFlags,
     ActionRowBuilder,
     ButtonBuilder,
     ButtonStyle,
     ComponentType
 } = require("discord.js");
+const {
+    disableComponentButtons,
+    disableMessageButtons,
+    editMessage,
+    registerShutdownCleanup
+} = require("../discord/shutdownManager");
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -22,19 +27,25 @@ module.exports = {
         const disableDelay = 2 * 60 * 1000;
         let disableTimeout;
         let refreshDisabled = false;
+        let isShuttingDown = false;
         let lastInteractionLatency = Date.now() - interaction.createdTimestamp;
+        let message;
+        let collector;
+        let latestResponse;
+        let unregisterShutdownCleanup = () => {};
 
         const restartDisableTimer = () => {
             if (disableTimeout) clearTimeout(disableTimeout);
 
             disableTimeout = setTimeout(async () => {
                 refreshDisabled = true;
+                latestResponse = buildResponse(lastInteractionLatency, true);
                 try {
-                    await interaction.editReply(
-                        buildResponse(lastInteractionLatency, true)
-                    );
+                    await editMessage(message, latestResponse);
                 } catch (error) {
                     console.error("Unable to disable the ping refresh button:", error);
+                } finally {
+                    collector.stop("expired");
                 }
             }, disableDelay);
         };
@@ -106,42 +117,73 @@ module.exports = {
             };
         };
 
+        latestResponse = buildResponse(lastInteractionLatency);
         await interaction.reply({
-            ...buildResponse(lastInteractionLatency),
-            flags: MessageFlags.Ephemeral,
+            ...latestResponse,
             withResponse: true
         });
 
-        const message = await interaction.fetchReply();
-        const collector = message.createMessageComponentCollector({
+        message = await interaction.fetchReply();
+        collector = message.createMessageComponentCollector({
             componentType: ComponentType.Button,
             time: 24 * 60 * 60 * 1000
         });
 
-        collector.on("collect", async (buttonInteraction) => {
+        unregisterShutdownCleanup = registerShutdownCleanup(
+            "/ping",
+            async () => {
+                isShuttingDown = true;
+                refreshDisabled = true;
+                if (disableTimeout) clearTimeout(disableTimeout);
+                collector.stop("shutdown");
+                await disableMessageButtons(message);
+            }
+        );
+
+        collector.on("end", async (_collected, reason) => {
+            unregisterShutdownCleanup();
+            if (disableTimeout) clearTimeout(disableTimeout);
+            if (reason === "shutdown" || refreshDisabled) return;
+
+            refreshDisabled = true;
+            latestResponse = buildResponse(lastInteractionLatency, true);
+            try {
+                await editMessage(message, latestResponse);
+            } catch (error) {
+                console.error("Unable to disable the expired ping button:", error);
+            }
+        });
+
+        collector.on("collect", async buttonInteraction => {
+            if (isShuttingDown) return;
             if (buttonInteraction.customId !== customId) return;
 
             if (buttonInteraction.user.id !== interaction.user.id) {
                 await buttonInteraction.reply({
-                    content: "Only the person who ran `/ping` can refresh this.",
-                    flags: MessageFlags.Ephemeral
+                    content: "Only the person who ran `/ping` can refresh this."
                 });
                 return;
             }
 
             if (refreshDisabled) {
                 await buttonInteraction.reply({
-                    content: "This refresh button has expired. Run `/ping` again.",
-                    flags: MessageFlags.Ephemeral
+                    content: "This refresh button has expired. Run `/ping` again."
                 });
                 return;
             }
 
             refreshDisabled = false;
             lastInteractionLatency = Date.now() - buttonInteraction.createdTimestamp;
-            await buttonInteraction.update(
-                buildResponse(lastInteractionLatency, false)
-            );
+            latestResponse = buildResponse(lastInteractionLatency, false);
+            await buttonInteraction.update(latestResponse);
+            if (isShuttingDown) {
+                latestResponse = {
+                    ...latestResponse,
+                    components: disableComponentButtons(latestResponse.components)
+                };
+                await editMessage(message, latestResponse);
+                return;
+            }
             restartDisableTimer();
         });
     }
