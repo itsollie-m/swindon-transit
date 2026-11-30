@@ -1,6 +1,6 @@
 require("dotenv").config();
 
-const { pool } = require("../database");
+const { pool } = require("../database/index.js");
 const { getRouteDetails } = require("./timetableService");
 
 async function main() {

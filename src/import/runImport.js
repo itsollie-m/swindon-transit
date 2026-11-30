@@ -2,7 +2,7 @@
 require("dotenv").config();
 
 const path = require("path");
-const { pool } = require("../database");
+const { pool } = require("../database/index.js");
 const { importGtfs } = require("./gtfsImporter");
 
 const TABLES = [

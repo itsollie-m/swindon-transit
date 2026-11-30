@@ -3,7 +3,7 @@ require("dotenv").config();
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { pool } = require("../src/database");
+const { pool } = require("../src/database/index.js");
 const { getRoutes } = require("../src/services/timetableService");
 
 test("All 58 routes are returned", async () => {

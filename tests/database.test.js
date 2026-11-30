@@ -3,7 +3,7 @@ require("dotenv").config();
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { pool } = require("../src/database");
+const { pool } = require("../src/database/index.js");
 
 test("Database connection is successful", async () => {
     const [rows] = await pool.query("SELECT 1 AS result");

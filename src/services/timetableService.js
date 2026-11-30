@@ -1,4 +1,4 @@
-const { pool } = require("../database");
+const { pool } = require("../database/index.js");
 const routeNumberCollator = new Intl.Collator("en", {
     numeric: true,
     sensitivity: "base"
