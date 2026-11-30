@@ -15,7 +15,9 @@ const {
 const {
     getRoutes,
     getRouteDetails,
-    getRouteTimetable
+    getRouteTimetable,
+    getRouteScheduledDepartures,
+    resolveBustimesRouteUrl
 } = require("../services/timetableService");
 const {
     disableMessageButtons,
@@ -24,6 +26,8 @@ const {
 } = require("../discord/shutdownManager");
 
 const ROUTES_PER_PAGE = 5;
+const TIMETABLE_JOURNEYS_PER_PAGE = 8;
+const DEPARTURE_WINDOW_MS = 2 * 60 * 60 * 1000;
 const COLLECTOR_LIFETIME = 14 * 60 * 1000;
 const CUSTOM_ID_PREFIX = "routes";
 const ROUTE_EMOJIS = Object.freeze({
@@ -109,6 +113,24 @@ function getPageCount(routes) {
     return Math.max(1, Math.ceil(routes.length / ROUTES_PER_PAGE));
 }
 
+function getNextScheduledDepartureRefreshAt(
+    departures,
+    nextDepartureTimestamp,
+    now = Date.now()
+) {
+    const refreshTimes = departures
+        .map(departure => departure.departureTimestamp * 1000 + 1000)
+        .filter(timestamp => timestamp > now);
+    const nextWindowTimestamp = nextDepartureTimestamp * 1000
+        - DEPARTURE_WINDOW_MS;
+
+    if (Number.isFinite(nextWindowTimestamp) && nextWindowTimestamp > now) {
+        refreshTimes.push(nextWindowTimestamp + 250);
+    }
+
+    return refreshTimes.length ? Math.min(...refreshTimes) : null;
+}
+
 function buildDirectoryComponents(
     routes,
     page,
@@ -182,23 +204,36 @@ function buildDirectoryComponents(
 
 function buildRouteDetailsComponents(
     route,
-    timetables,
+    departures,
     ownerId,
     sessionId,
+    bustimesUrl,
     disabled = false
 ) {
     const destinations = Array.isArray(route.destinations)
-        ? route.destinations
+        ? route.destinations.slice(0, 5)
         : [];
+    const operatingDays = route.operatingDays || {};
     const destinationList = destinations.length
         ? destinations.map(destination => `• ${destination}`).join("\n")
-        : "No destination information is available.";
+        : "Not available in the timetable data.";
+    const scheduledDepartures = departures.length
+        ? departures.map(departure => {
+            const time = Number.isInteger(departure.departureTimestamp)
+                ? `<t:${departure.departureTimestamp}:t> · <t:${departure.departureTimestamp}:R>`
+                : "Scheduled time unavailable";
+
+            return `• **${time}** · ${departure.origin || "Unknown stop"} → ${departure.destination || "Unknown destination"}`;
+        }).join("\n")
+        : "No remaining scheduled departures for today.";
     const routeSummary = [
         `# Route ${route.number || "—"}${route.name ? ` · ${route.name}` : ""}`,
         Number.isInteger(route.journeyCount)
-            ? `**Scheduled journeys:** ${route.journeyCount}`
+            ? `**Scheduled journeys:** ${route.journeyCount.toLocaleString()}`
             : "",
-        `**Destinations**\n${destinationList}`
+        `**Key destinations:**\n${destinationList}`,
+        `**Operating days:**\n• Weekdays ${operatingDays.weekdays ? "✅" : "❌"}\n• Saturdays ${operatingDays.saturday ? "✅" : "❌"}\n• Sundays ${operatingDays.sunday ? "✅" : "❌"}`,
+        "**Public holidays:** Most public holidays follow the Sunday timetable."
     ].filter(Boolean).join("\n\n");
     const routeColour = typeof route.colour === "string"
         ? route.colour.trim().replace(/^#/, "")
@@ -213,28 +248,92 @@ function buildRouteDetailsComponents(
         .addTextDisplayComponents(
             createTextDisplay(truncateText(routeSummary))
         )
-        .addSeparatorComponents(new SeparatorBuilder());
-
-    for (const timetable of timetables) {
-        const journeys = timetable.journeys.slice(0, 8);
-        const departures = journeys.length
-            ? journeys.map(journey =>
-                `• **${journey.departureTime}** — ${journey.origin} → ${journey.destination}`
-            ).join("\n")
-            : "No timetable entries are available.";
-        const moreJourneys = timetable.journeys.length > journeys.length
-            ? `\n…and ${timetable.journeys.length - journeys.length} more journeys`
-            : "";
-
-        container.addTextDisplayComponents(createTextDisplay(
-            truncateText(
-                `## ${timetable.timetableLabel}\n${departures}${moreJourneys}`
-            )
+        .addSeparatorComponents(new SeparatorBuilder())
+        .addTextDisplayComponents(createTextDisplay(
+            `## Scheduled departures · next 2 hours\n${scheduledDepartures}\n\n_Times are from the published timetable, not live predictions._`
         ));
+
+    const buttons = [
+        new ButtonBuilder()
+            .setCustomId(`${CUSTOM_ID_PREFIX}:${ownerId}:${sessionId}:back`)
+            .setLabel("Back to routes")
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(disabled),
+        new ButtonBuilder()
+            .setCustomId(`${CUSTOM_ID_PREFIX}:${ownerId}:${sessionId}:timetable`)
+            .setLabel("View timetable")
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(disabled)
+    ];
+
+    if (bustimesUrl) {
+        buttons.push(new ButtonBuilder()
+            .setLabel("View on Bustimes")
+            .setStyle(ButtonStyle.Link)
+            .setURL(bustimesUrl));
     }
 
     container.addActionRowComponents(
+        new ActionRowBuilder().addComponents(...buttons)
+    );
+
+    return [container];
+}
+
+function buildFullTimetableComponents(
+    route,
+    timetables,
+    ownerId,
+    sessionId,
+    page = 0,
+    disabled = false
+) {
+    const journeys = timetables.flatMap(timetable =>
+        timetable.journeys.map(journey => ({
+            ...journey,
+            timetableLabel: timetable.timetableLabel
+        }))
+    );
+    const pageCount = Math.max(
+        1,
+        Math.ceil(journeys.length / TIMETABLE_JOURNEYS_PER_PAGE)
+    );
+    const currentPage = Math.min(Math.max(page, 0), pageCount - 1);
+    const currentJourneys = journeys.slice(
+        currentPage * TIMETABLE_JOURNEYS_PER_PAGE,
+        (currentPage + 1) * TIMETABLE_JOURNEYS_PER_PAGE
+    );
+    const container = new ContainerBuilder().addTextDisplayComponents(
+        createTextDisplay(
+            `# Route ${route.number || "—"} · Timetable\nPublished schedule · Page ${currentPage + 1} of ${pageCount}`
+        )
+    );
+
+    const departures = currentJourneys.length
+        ? currentJourneys.map(journey =>
+            `• **${journey.timetableLabel} · ${journey.departureTime}** — ${journey.origin} → ${journey.destination}`
+        ).join("\n")
+        : "No timetable entries are available.";
+
+    container.addTextDisplayComponents(createTextDisplay(departures));
+
+    container.addActionRowComponents(
         new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setCustomId(`${CUSTOM_ID_PREFIX}:${ownerId}:${sessionId}:timetableprev`)
+                .setLabel("Previous")
+                .setStyle(ButtonStyle.Secondary)
+                .setDisabled(disabled || currentPage === 0),
+            new ButtonBuilder()
+                .setCustomId(`${CUSTOM_ID_PREFIX}:${ownerId}:${sessionId}:timetablenext`)
+                .setLabel("Next")
+                .setStyle(ButtonStyle.Secondary)
+                .setDisabled(disabled || currentPage >= pageCount - 1),
+            new ButtonBuilder()
+                .setCustomId(`${CUSTOM_ID_PREFIX}:${ownerId}:${sessionId}:overview`)
+                .setLabel("Back to route overview")
+                .setStyle(ButtonStyle.Secondary)
+                .setDisabled(disabled),
             new ButtonBuilder()
                 .setCustomId(`${CUSTOM_ID_PREFIX}:${ownerId}:${sessionId}:back`)
                 .setLabel("Back to routes")
@@ -258,7 +357,9 @@ module.exports = {
         .setContexts([0, 1, 2]),
 
     buildDirectoryComponents,
+    getNextScheduledDepartureRefreshAt,
     buildRouteDetailsComponents,
+    buildFullTimetableComponents,
 
     async execute(interaction) {
         const routes = await getRoutes();
@@ -266,6 +367,12 @@ module.exports = {
         const sessionId = randomUUID();
         let page = 0;
         let isShuttingDown = false;
+        let timetablePage = 0;
+        let currentView = "directory";
+        let selectedRouteDetails = null;
+        let selectedBustimesUrl = null;
+        let departureRefreshTimeout = null;
+        let departureRefreshGeneration = 0;
         let currentComponents = buildDirectoryComponents(
             routes,
             page,
@@ -286,10 +393,95 @@ module.exports = {
         });
         let unregisterShutdownCleanup = () => {};
 
+        function cancelDepartureRefresh() {
+            departureRefreshGeneration++;
+
+            if (departureRefreshTimeout) {
+                clearTimeout(departureRefreshTimeout);
+                departureRefreshTimeout = null;
+            }
+        }
+
+        async function refreshScheduledDepartures(generation) {
+            if (
+                generation !== departureRefreshGeneration ||
+                isShuttingDown ||
+                currentView !== "overview" ||
+                !selectedRouteDetails
+            ) {
+                return;
+            }
+
+            try {
+                const departureBoard = await getRouteScheduledDepartures(
+                    selectedRouteDetails.route.id
+                );
+
+                if (
+                    generation !== departureRefreshGeneration ||
+                    isShuttingDown ||
+                    currentView !== "overview"
+                ) {
+                    return;
+                }
+
+                selectedRouteDetails = {
+                    ...selectedRouteDetails,
+                    ...departureBoard
+                };
+                currentComponents = buildRouteDetailsComponents(
+                    selectedRouteDetails.route,
+                    selectedRouteDetails.departures,
+                    ownerId,
+                    sessionId,
+                    selectedBustimesUrl
+                );
+                await interaction.editReply({
+                    components: currentComponents,
+                    allowedMentions: { parse: [] }
+                });
+                scheduleDepartureRefresh();
+            } catch (error) {
+                if (generation !== departureRefreshGeneration) return;
+
+                console.error("Unable to refresh scheduled route departures:", error);
+                departureRefreshTimeout = setTimeout(
+                    () => refreshScheduledDepartures(generation),
+                    30 * 1000
+                );
+            }
+        }
+
+        function scheduleDepartureRefresh() {
+            cancelDepartureRefresh();
+
+            if (
+                isShuttingDown ||
+                currentView !== "overview" ||
+                !selectedRouteDetails
+            ) {
+                return;
+            }
+
+            const now = Date.now();
+            const nextRefresh = getNextScheduledDepartureRefreshAt(
+                selectedRouteDetails.departures,
+                selectedRouteDetails.nextDepartureTimestamp,
+                now
+            );
+            if (nextRefresh === null) return;
+            const generation = departureRefreshGeneration;
+            departureRefreshTimeout = setTimeout(
+                () => refreshScheduledDepartures(generation),
+                Math.max(1000, nextRefresh - now)
+            );
+        }
+
         unregisterShutdownCleanup = registerShutdownCleanup(
             "/routes",
             async () => {
                 isShuttingDown = true;
+                cancelDepartureRefresh();
                 collector.stop("shutdown");
                 await disableMessageButtons(message);
             }
@@ -351,6 +543,10 @@ module.exports = {
                 }
 
                 if (action === "back") {
+                    cancelDepartureRefresh();
+                    currentView = "directory";
+                    selectedRouteDetails = null;
+                    selectedBustimesUrl = null;
                     currentComponents = buildDirectoryComponents(
                         routes,
                         page,
@@ -361,6 +557,132 @@ module.exports = {
                         components: currentComponents,
                         allowedMentions: { parse: [] }
                     });
+                    return;
+                }
+
+                if (action === "overview" && selectedRouteDetails) {
+                    cancelDepartureRefresh();
+                    await buttonInteraction.deferUpdate();
+
+                    try {
+                        const departureBoard = await getRouteScheduledDepartures(
+                            selectedRouteDetails.route.id
+                        );
+
+                        if (isShuttingDown) return;
+
+                        selectedRouteDetails = {
+                            ...selectedRouteDetails,
+                            ...departureBoard
+                        };
+                        currentView = "overview";
+                        currentComponents = buildRouteDetailsComponents(
+                            selectedRouteDetails.route,
+                            selectedRouteDetails.departures,
+                            ownerId,
+                            sessionId,
+                            selectedBustimesUrl
+                        );
+                        await interaction.editReply({
+                            components: currentComponents,
+                            allowedMentions: { parse: [] }
+                        });
+                        scheduleDepartureRefresh();
+                    } catch (error) {
+                        if (isShuttingDown) return;
+
+                        console.error(
+                            "Unable to reload scheduled route departures:",
+                            error
+                        );
+                        await buttonInteraction.followUp({
+                            components: createNoticeComponents(
+                                "Unable to refresh scheduled departures. Please try again."
+                            ),
+                            flags: MessageFlags.IsComponentsV2
+                                | MessageFlags.Ephemeral,
+                            allowedMentions: { parse: [] }
+                        });
+                    }
+                    return;
+                }
+
+                if (
+                    (action === "timetableprev" || action === "timetablenext") &&
+                    selectedRouteDetails?.timetables
+                ) {
+                    const journeyCount = selectedRouteDetails.timetables.reduce(
+                        (total, timetable) => total + timetable.journeys.length,
+                        0
+                    );
+                    const pageCount = Math.max(
+                        1,
+                        Math.ceil(journeyCount / TIMETABLE_JOURNEYS_PER_PAGE)
+                    );
+                    timetablePage = Math.min(
+                        Math.max(
+                            timetablePage + (action === "timetablenext" ? 1 : -1),
+                            0
+                        ),
+                        pageCount - 1
+                    );
+                    currentComponents = buildFullTimetableComponents(
+                        selectedRouteDetails.route,
+                        selectedRouteDetails.timetables,
+                        ownerId,
+                        sessionId,
+                        timetablePage
+                    );
+                    await buttonInteraction.update({
+                        components: currentComponents,
+                        allowedMentions: { parse: [] }
+                    });
+                    return;
+                }
+
+                if (action === "timetable" && selectedRouteDetails) {
+                    cancelDepartureRefresh();
+                    currentView = "timetable";
+                    await buttonInteraction.deferUpdate();
+
+                    try {
+                        if (!selectedRouteDetails.timetables) {
+                            selectedRouteDetails.timetables = await Promise.all([
+                                getRouteTimetable(selectedRouteDetails.route.number, "weekdays"),
+                                getRouteTimetable(selectedRouteDetails.route.number, "saturdays"),
+                                getRouteTimetable(selectedRouteDetails.route.number, "sundays")
+                            ]);
+                        }
+
+                        if (isShuttingDown) return;
+
+                        timetablePage = 0;
+                        currentComponents = buildFullTimetableComponents(
+                            selectedRouteDetails.route,
+                            selectedRouteDetails.timetables,
+                            ownerId,
+                            sessionId,
+                            timetablePage
+                        );
+                        await interaction.editReply({
+                            components: currentComponents,
+                            allowedMentions: { parse: [] }
+                        });
+                    } catch (error) {
+                        if (isShuttingDown) return;
+
+                        console.error("Unable to load the route timetable:", error);
+                        currentView = "overview";
+                        scheduleDepartureRefresh();
+                        await buttonInteraction.followUp({
+                            components: createNoticeComponents(
+                                "Unable to load the timetable right now. Please try again."
+                            ),
+                            flags: MessageFlags.IsComponentsV2
+                                | MessageFlags.Ephemeral,
+                            allowedMentions: { parse: [] }
+                        });
+                    }
                     return;
                 }
 
@@ -385,16 +707,16 @@ module.exports = {
                 await buttonInteraction.deferUpdate();
 
                 try {
-                    const [route, ...timetables] = await Promise.all([
+                    const [route, departureBoard] = await Promise.all([
                         getRouteDetails(selectedRoute.number),
-                        getRouteTimetable(selectedRoute.number, "weekdays"),
-                        getRouteTimetable(selectedRoute.number, "saturdays"),
-                        getRouteTimetable(selectedRoute.number, "sundays")
+                        getRouteScheduledDepartures(selectedRoute.id)
                     ]);
 
                     if (isShuttingDown) return;
 
                     if (!route) {
+                        cancelDepartureRefresh();
+                        currentView = "directory";
                         currentComponents = buildDirectoryComponents(
                             routes,
                             page,
@@ -409,21 +731,31 @@ module.exports = {
                         return;
                     }
 
+                    selectedRouteDetails = { route, ...departureBoard };
+                    currentView = "overview";
+                    selectedBustimesUrl = resolveBustimesRouteUrl(
+                        route.id,
+                        route.bustimesUrl
+                    );
                     currentComponents = buildRouteDetailsComponents(
                         route,
-                        timetables,
+                        selectedRouteDetails.departures,
                         ownerId,
-                        sessionId
+                        sessionId,
+                        selectedBustimesUrl
                     );
                     await interaction.editReply({
                         components: currentComponents,
                         allowedMentions: { parse: [] }
                     });
+                    scheduleDepartureRefresh();
                 } catch (error) {
                     if (isShuttingDown) return;
 
+                    cancelDepartureRefresh();
+                    currentView = "directory";
                     console.error(
-                        `Unable to load timetable details for route ${selectedRoute.number}:`,
+                        `Unable to load route details for route ${selectedRoute.number}:`,
                         error
                     );
                     currentComponents = buildDirectoryComponents(
@@ -431,7 +763,7 @@ module.exports = {
                         page,
                         ownerId,
                         sessionId,
-                        "Unable to load that route's timetable. Please try again."
+                        "Unable to load that route's overview. Please try again."
                     );
                     await interaction.editReply({
                         components: currentComponents,
@@ -450,6 +782,8 @@ module.exports = {
 
         collector.on("end", async (_collected, reason) => {
             unregisterShutdownCleanup();
+            cancelDepartureRefresh();
+            currentView = "expired";
             if (reason === "shutdown") return;
 
             currentComponents = buildDirectoryComponents(

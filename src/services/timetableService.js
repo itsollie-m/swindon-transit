@@ -1,4 +1,7 @@
 const { pool } = require("../database/index.js");
+const UK_TIME_ZONE = "Europe/London";
+const UPCOMING_DEPARTURE_WINDOW_SECONDS = 2 * 60 * 60;
+const ROUTE_DEPARTURE_LOOKAHEAD_LIMIT = 250;
 const routeNumberCollator = new Intl.Collator("en", {
     numeric: true,
     sensitivity: "base"
@@ -101,6 +104,7 @@ async function getRouteDetails(routeNumber) {
             r.route_id,
             r.route_short_name,
             r.route_long_name,
+            r.route_url,
             r.route_color,
             r.route_text_color,
             COUNT(DISTINCT t.trip_id) AS journey_count,
@@ -116,6 +120,7 @@ async function getRouteDetails(routeNumber) {
             r.route_id,
             r.route_short_name,
             r.route_long_name,
+            r.route_url,
             r.route_color,
             r.route_text_color`,
         [String(routeNumber)]
@@ -126,17 +131,38 @@ async function getRouteDetails(routeNumber) {
     }
 
     const route = rows[0];
+    const [serviceRows] = await pool.execute(
+        `SELECT
+            MAX(c.monday) AS monday,
+            MAX(c.tuesday) AS tuesday,
+            MAX(c.wednesday) AS wednesday,
+            MAX(c.thursday) AS thursday,
+            MAX(c.friday) AS friday,
+            MAX(c.saturday) AS saturday,
+            MAX(c.sunday) AS sunday
+         FROM trips t
+         LEFT JOIN calendar c ON c.service_id = t.service_id
+         WHERE t.route_id = ?`,
+        [route.route_id]
+    );
 
     return {
         id: route.route_id,
         number: route.route_short_name,
         name: route.route_long_name,
+        bustimesUrl: route.route_url,
         colour: route.route_color,
         textColour: route.route_text_color,
         journeyCount: Number(route.journey_count),
         destinations: route.destinations
             ? route.destinations.split("|||")
-            : []
+            : [],
+        operatingDays: {
+            weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]
+                .some(day => Number(serviceRows[0]?.[day]) === 1),
+            saturday: Number(serviceRows[0]?.saturday) === 1,
+            sunday: Number(serviceRows[0]?.sunday) === 1
+        }
     };
 }
 
@@ -289,15 +315,6 @@ async function getJourneyDetails(tripId) {
     };
 }
 
-// DATE UTILITIES
-function formatDate(date) {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-
-    return `${year}-${month}-${day}`;
-}
-
 function formatGtfsTime(time) {
     if (!time) return null;
 
@@ -309,29 +326,67 @@ function formatGtfsTime(time) {
     ].join(":");
 }
 
-function getCurrentGtfsTime(date) {
+function getCurrentGtfsTime(date, timeZone = UK_TIME_ZONE) {
+    return getDateTimeParts(date, timeZone).slice(3).join(":");
+}
+
+function getDateTimeParts(date, timeZone) {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23"
+    }).formatToParts(date);
+    const values = Object.fromEntries(
+        parts.filter(part => part.type !== "literal")
+            .map(part => [part.type, part.value])
+    );
+
     return [
-        String(date.getHours()).padStart(2, "0"),
-        String(date.getMinutes()).padStart(2, "0"),
-        String(date.getSeconds()).padStart(2, "0")
-    ].join(":");
+        values.year,
+        values.month,
+        values.day,
+        values.hour,
+        values.minute,
+        values.second
+    ];
+}
+
+function getGtfsDateAndWeekday(date, timeZone) {
+    const [year, month, day] = getDateTimeParts(date, timeZone);
+    const weekday = new Intl.DateTimeFormat("en", {
+        timeZone,
+        weekday: "long"
+    }).format(date).toLowerCase();
+
+    return {
+        dateString: `${year}-${month}-${day}`,
+        weekday
+    };
+}
+
+function getScheduledDepartureTimestamp(date, departureTime, timeZone = UK_TIME_ZONE) {
+    const [, , , hour, minute, second] = getDateTimeParts(date, timeZone);
+    const [departureHour, departureMinute, departureSecond = "0"] =
+        departureTime.split(":").map(Number);
+    const secondsUntil = departureHour * 3600
+        + departureMinute * 60
+        + departureSecond
+        - (Number(hour) * 3600 + Number(minute) * 60 + Number(second));
+
+    return Math.floor((date.getTime() + secondsUntil * 1000) / 1000);
 }
 
 // CALENDAR
-async function getActiveServices(date) {
-    const dateString = formatDate(date);
-
-    const weekdays = [
-        "sunday",
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday"
-    ];
-
-    const weekday = weekdays[date.getDay()];
+async function getActiveServices(date, options = {}) {
+    const { dateString, weekday } = getGtfsDateAndWeekday(
+        date,
+        options.timeZone || UK_TIME_ZONE
+    );
 
     const [calendarRows] = await pool.execute(
         `SELECT service_id FROM calendar
@@ -363,6 +418,129 @@ async function getActiveServices(date) {
     return [...activeServices];
 }
 
+function resolveBustimesRouteUrl(routeId, routeUrl, mapping = process.env.BUSTIMES_ROUTE_URLS) {
+    let configuredUrls = {};
+
+    if (mapping) {
+        try {
+            configuredUrls = JSON.parse(mapping);
+        } catch (error) {
+            throw new Error("BUSTIMES_ROUTE_URLS must be a valid JSON object.", {
+                cause: error
+            });
+        }
+
+        if (
+            !configuredUrls ||
+            typeof configuredUrls !== "object" ||
+            Array.isArray(configuredUrls)
+        ) {
+            throw new Error("BUSTIMES_ROUTE_URLS must be a valid JSON object.");
+        }
+    }
+
+    const candidate = configuredUrls[routeId] || routeUrl;
+
+    if (!candidate) return null;
+
+    try {
+        const url = new URL(candidate);
+        const allowedHosts = ["bustimes.org", "www.bustimes.org"];
+
+        return url.protocol === "https:" && allowedHosts.includes(url.hostname)
+            ? url.toString()
+            : null;
+    } catch {
+        return null;
+    }
+}
+
+function createScheduledDepartureBoard(upcoming, limit) {
+    const departures = upcoming
+        .filter(departure =>
+            departure.secondsUntil >= 0 &&
+            departure.secondsUntil <= UPCOMING_DEPARTURE_WINDOW_SECONDS
+        )
+        .slice(0, limit)
+        .map(({ secondsUntil: _secondsUntil, ...departure }) => departure);
+
+    return {
+        departures,
+        nextDepartureTimestamp: upcoming.find(
+            departure =>
+                departure.secondsUntil > UPCOMING_DEPARTURE_WINDOW_SECONDS
+        )?.departureTimestamp || null
+    };
+}
+
+async function getRouteScheduledDepartures(routeId, options = {}) {
+    if (!routeId) {
+        throw new Error("A route ID is required.");
+    }
+
+    const date = options.date || new Date();
+    const timeZone = options.timeZone || UK_TIME_ZONE;
+    const [, , , hour, minute, second] = getDateTimeParts(date, timeZone);
+    const fromTime = options.fromTime || `${hour}:${minute}:${second}`;
+    const limit = Math.min(Math.max(Number(options.limit) || 7, 5), 8);
+    const activeServices = await getActiveServices(date, { timeZone });
+
+    if (activeServices.length === 0) {
+        return { departures: [], nextDepartureTimestamp: null };
+    }
+
+    const servicePlaceholders = activeServices.map(() => "?").join(", ");
+    const [rows] = await pool.execute(
+        `SELECT
+            st.departure_time,
+            t.trip_id,
+            t.trip_headsign,
+            origin_stop.stop_name AS origin
+         FROM trips t
+         JOIN stop_times st
+            ON st.trip_id = t.trip_id
+            AND st.stop_sequence = (
+                SELECT MIN(first_time.stop_sequence)
+                FROM stop_times first_time
+                WHERE first_time.trip_id = t.trip_id
+            )
+         JOIN stops origin_stop ON origin_stop.stop_id = st.stop_id
+         WHERE t.route_id = ?
+         AND t.service_id IN (${servicePlaceholders})
+         AND TIME_TO_SEC(st.departure_time) >= TIME_TO_SEC(?)
+         ORDER BY TIME_TO_SEC(st.departure_time), t.trip_id
+         LIMIT ?`,
+        [routeId, ...activeServices, fromTime, ROUTE_DEPARTURE_LOOKAHEAD_LIMIT]
+    );
+
+    const nowSeconds = Number(hour) * 3600
+        + Number(minute) * 60
+        + Number(second);
+    const upcoming = rows.map(row => {
+        const [departureHour, departureMinute, departureSecond = "0"] =
+            row.departure_time.split(":").map(Number);
+        const secondsUntil = departureHour * 3600
+            + departureMinute * 60
+            + departureSecond
+            - nowSeconds;
+
+        return {
+            tripId: row.trip_id,
+            departureTime: formatGtfsTime(row.departure_time),
+            origin: row.origin,
+            destination: row.trip_headsign,
+            secondsUntil,
+            departureTimestamp: getScheduledDepartureTimestamp(
+                date,
+                row.departure_time,
+                timeZone
+            )
+        };
+    });
+
+    return createScheduledDepartureBoard(upcoming, limit);
+}
+
 // DEPARTURES
 async function getDepartures(stopId, options = {}) {
     if (!stopId) {
@@ -370,13 +548,18 @@ async function getDepartures(stopId, options = {}) {
     }
 
     const date = options.date || new Date();
-    const fromTime = options.fromTime || getCurrentGtfsTime(date);
+    const fromTime = options.fromTime || getCurrentGtfsTime(
+        date,
+        options.timeZone || UK_TIME_ZONE
+    );
     const limit = Math.min(
         Math.max(Number(options.limit) || 20, 1),
         100
     );
 
-    const activeServices = await getActiveServices(date);
+    const activeServices = await getActiveServices(date, {
+        timeZone: options.timeZone
+    });
 
     if (activeServices.length === 0) return [];
 
@@ -427,6 +610,11 @@ module.exports = {
     getRouteDetails,
     getRouteTimetable,
     getActiveServices,
+    getGtfsDateAndWeekday,
+    getScheduledDepartureTimestamp,
+    createScheduledDepartureBoard,
+    getRouteScheduledDepartures,
+    resolveBustimesRouteUrl,
     getDepartures,
     getJourneyDetails
 };

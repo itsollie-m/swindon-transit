@@ -86,6 +86,17 @@ cp .env.example .env
 
 6. Start development once the application entry point is ready.
 
+### Bustimes route links
+
+`/routes` uses a valid Bustimes `route_url` from GTFS when one is present. If
+the feed does not include verified Bustimes URLs, configure
+`BUSTIMES_ROUTE_URLS` in `.env` as a JSON object keyed by the exact GTFS
+`route_id` (for example, `{"TDTR:16":"https://bustimes.org/services/verified-route"}`).
+Routes without a verified URL do not show a Bustimes button. The GTFS feed's
+`calendar_dates` entries are applied to scheduled departures, but those entries
+do not identify public holidays by name, so the route overview reports that
+limitation instead of guessing.
+
 > The application is currently under development, so the complete deployment instructions will be added as functionality becomes available.
 
 ## Data Sources & Licensing
